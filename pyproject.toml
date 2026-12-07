@@ -19,6 +19,15 @@ dependencies = [
     "xxhash",
 ]
 
+[project.optional-dependencies]
+cuda = [
+    "triton>=3.0.0",
+    "flash-attn",
+]
+npu = [
+    "torch-npu",
+]
+
 [project.urls]
 Homepage="https://github.com/GeeeekExplorer/nano-vllm"
 
