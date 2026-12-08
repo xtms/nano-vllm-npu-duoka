@@ -1,4 +1,5 @@
 import atexit
+import time
 from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
@@ -32,13 +33,38 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
+        self._exited = False
         atexit.register(self.exit)
 
     def exit(self):
-        self.model_runner.call("exit")
-        del self.model_runner
-        for p in self.ps:
-            p.join()
+        # 幂等：atexit 可能被显式调用重复触发
+        if self._exited:
+            return
+        self._exited = True
+        # 通知子进程退出。子进程可能已崩溃/失联，任何一步都不能让 shutdown 挂死。
+        try:
+            self.model_runner.call("exit")
+        except Exception:
+            pass
+        try:
+            for p in self.ps:
+                p.join(timeout=15)
+                if p.is_alive():
+                    # 子进程异常挂死（如卡在某个 collective）：强制结束，避免 shutdown 挂死
+                    p.terminate()
+                    p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+        except Exception:
+            pass
+        # 子进程全部退出后再 close Event，避免与子进程的 event.wait() 竞争。
+        for event in self.events:
+            try:
+                event.close()
+            except Exception:
+                pass
+        self.ps = []
+        self.events = []
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
@@ -48,6 +74,9 @@ class LLMEngine:
 
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
+        if not seqs:
+            # KV cache 耗尽等原因导致本轮无 seq 可调度：跳过模型前向，返回空
+            return [], 0
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
@@ -73,6 +102,10 @@ class LLMEngine:
         while not self.is_finished():
             t = perf_counter()
             output, num_tokens = self.step()
+            if not output and num_tokens == 0:
+                # 本轮无 seq 可调度（如 KV cache 满）：短暂等待后重试，避免忙等
+                time.sleep(0.01)
+                continue
             if num_tokens > 0:
                 prefill_throughput = num_tokens / (perf_counter() - t)
             else:

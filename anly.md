@@ -1,11 +1,12 @@
 # nano-vllm 代码分析
 
 > 分析时间：2026-12-04
-> 范围：全部 23 个 Python 文件（约 2100 行）+ 脚本 + git 历史
+> 修订时间：2026-12-07（NPU 适配已提交并推送至 xtms/nano-vllm-npu-duoka）
+> 范围：全部 23 个 Python 文件（1926 行）+ 脚本 + git 历史
 
 ## 项目定位
 
-**nano-vllm** — 一个从零实现的轻量级 vLLM，核心是 ~1200 行可读的推理引擎，宣称离线推理速度可媲美 vLLM。当前工作目录是**上游主分支 + 一批未提交的 NPU（昇腾）适配改动**，这是本仓库当前最有信息量的部分。
+**nano-vllm** — 一个从零实现的轻量级 vLLM，核心是可读的推理引擎，宣称离线推理速度可媲美 vLLM。当前仓库是**上游主分支 + NPU（昇腾）适配改动（commit d119239，已推送至 xtms/nano-vllm-npu-duoka）**。NPU 适配是相对上游最有信息量的部分。
 
 ## 总体架构与数据流
 
@@ -32,27 +33,29 @@ LLM (nanovllm/llm.py)
 - **CUDA Graph**：decode 阶段按 `graph_bs=[1,2,4,8,16,32,...512]` 阶梯捕获，`run_model` 选最小不小于 batch 的图，buffer 复用
 - **采样**：Gumbel-max（指数扰动 + argmax），所以刻意禁止 `temperature=0`（`sampling_params.py:11`）
 
-## 本地未提交改动：NPU 适配
+## NPU 适配改动（已提交，commit d119239）
 
-这是当前工作树的特征，改动方向很清晰：
+首次分析时这批改动尚未提交；2026-12-07 已整体提交（18 个文件，+1013/−114）并推送至 xtms 仓库，同时更新了 README、pyproject.toml，并把 `torch_compile_debug/` 加入 `.gitignore`。改动方向很清晰：
 
 | 文件 | 改动内容 |
 |---|---|
-| `config.py` | `gpu_memory_utilization` → `memory_utilization`，新增 `device_type ∈ {cuda, npu}` |
+| `config.py` | `gpu_memory_utilization` → `memory_utilization`，新增 `device_type ∈ {cuda, npu}`、`device_ids`（每 TP rank 指定物理卡） |
 | `utils/device.py` | **新增**：把所有 `torch.cuda.*` 封装成按 device_type 分发的抽象层（nccl/hccl、`make_device`、`mem_get_info`…） |
 | `utils/compile.py` | **新增**：`optional_compile` 装饰器——NPU 环境（检测到 `torch_npu`）下把 `torch.compile` 降级为 no-op，避免 Triton inductor 不稳定 |
 | `layers/attention.py` | **改动最大（+229 行）**：flash-attn import 失败时回退到纯 PyTorch SDPA；`store_kvcache` 用 mask + advanced indexing 写入，`_gather_kv_from_cache` 逐块 gather，prefill/decode 各有一套 SDPA 路径，含 GQA repeat |
-| `engine/model_runner.py` | 所有 `.cuda()` → `.to(self.device)`，图捕获改为经 `is_graph_available`（NPU 返回 False，走 eager） |
-| `v1/run_api_server.py` | **新增**：FastAPI 服务，`/v1/completions`、`/v1/chat/completions`（OpenAI 风格） |
+| `engine/model_runner.py` | 所有 `.cuda()` → `.to(self.device)`，先 set_device 再 init 进程组（避免 TP 通信落到错误物理卡），图捕获改经 `is_graph_available`（NPU 返回 False，走 eager） |
+| `v1/run_api_server.py` | **新增**：FastAPI 服务，`/v1/completions`、`/v1/chat/completions`、`/health`、`/v1/models`（OpenAI 风格） |
+| `pyproject.toml` | 新增 `[project.optional-dependencies]`：`cuda`（triton + flash-attn）、`npu`（torch-npu） |
+| `README.md` | 新增 NPU 用法、API server、安装 extras 章节；行数声明更新为 ~1,900 |
 | 脚本 | **新增** `run_npu_bench.sh` / `run_npu_example.sh`（Ascend 环境变量），`example_npu.py` |
 
 ## 值得注意的问题点
 
 ### 正确性/健壮性风险
 
-1. **共享内存固定 1MB**（`model_runner.py:64`）：TP>1 时每个 step 把整个 `seqs` 列表 pickle 进 shm。大批量 prefill（如 256 seqs × 1024 tokens）pickle 后很可能超过 1MB，触发 `BufferError`。这是最可能在实际 TP 运行时炸掉的地方。
+1. **共享内存固定 1MB**（`model_runner.py:71`，`size=2**20`）：TP>1 时每个 step 把整个 `seqs` 列表 pickle 进 shm。大批量 prefill（如 256 seqs × 1024 tokens）pickle 后很可能超过 1MB，触发 `BufferError`。这是最可能在实际 TP 运行时炸掉的地方。
 2. **固定 master addr `tcp://localhost:2333`**：同机多个 TP 实例会端口冲突；且 TP 只支持单机多卡。
-3. **`torch_compile_debug/` 目录残留在仓库根目录**（两次 torch.compile 的产物），未 gitignore，提交会污染仓库。
+3. **`torch_compile_debug/` 目录残留在仓库根目录**（两次 torch.compile 的产物）。**已解决**：commit d119239 已将其加入 `.gitignore`（`.gitignore:165`），未进入提交。
 
 ### NPU 回退路径的性能
 
@@ -61,10 +64,10 @@ LLM (nanovllm/llm.py)
 ### 工程层面
 
 - API server 的 endpoint 是 `async def` 但内部同步调用 `llm.generate`，会阻塞事件循环，多并发请求只能排队；且无 streaming。
-- README 宣称 ~1200 行，当前含 NPU 适配已到 ~2100 行。
+- README 行数声明已由 ~1200 更新为 ~1,900，与当前包实际 1,926 行基本吻合（核心引擎约 1,721 行，含 v1/run_api_server.py 共 1,926 行）。
 - `SamplingParams` 用断言禁止 greedy（`temperature=0`），是设计取舍但文档没提。
 - `prepare_decode` 的 position/slot 语义自洽（`len(seq)` 已含已生成 token），这点已核对过，不是 bug，只是和 vLLM 的 `cache_seqlens` 约定不同，容易看走眼。
 
 ## 小结
 
-整体代码质量不错：scheduler 的分块预填 + 前缀缓存 + TP + CUDA Graph 的编排清晰，weight_loader 体系统一。当前 NPU 适配属于"能跑起来、正确性优先"的阶段（SDPA fallback 慢、无 graph、torch.compile 禁用），下一步如果要做性能，重点应该放在 SDPA fallback 的向量化和 1MB shm 的容量问题上。
+整体代码质量不错：scheduler 的分块预填 + 前缀缓存 + TP + CUDA Graph 的编排清晰，weight_loader 体系统一。NPU 适配属于"能跑起来、正确性优先"的阶段（SDPA fallback 慢、无 graph、torch.compile 禁用），已于 2026-12-07 提交推送、暂未改动。下一步如果要做性能，重点应该放在 SDPA fallback 的向量化和 1MB shm 的容量问题上。

@@ -57,18 +57,26 @@ class Scheduler:
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
+            if not self.block_manager.can_append(seq):
+                if not self.running:
+                    # 只剩当前 seq 且没有空闲 KV 块：放回 running，本轮不调度，
+                    # 由引擎层等待重试（不再 assert 崩溃）。
+                    self.running.append(seq)
                     break
-            else:
-                seq.num_scheduled_tokens = 1
-                seq.is_prefill = False
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-        assert scheduled_seqs
+                # 抢占一个其它 running seq 腾出 KV 块
+                self.preempt(self.running.pop())
+                if not self.block_manager.can_append(seq):
+                    # 抢占后仍无空闲块：放回当前 seq，稍后重试
+                    self.running.append(seq)
+                    break
+            seq.num_scheduled_tokens = 1
+            seq.is_prefill = False
+            self.block_manager.may_append(seq)
+            scheduled_seqs.append(seq)
+
+        if not scheduled_seqs:
+            # KV cache 耗尽：本轮无 seq 可调度，返回空让引擎层等待
+            return [], False
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 

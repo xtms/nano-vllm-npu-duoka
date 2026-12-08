@@ -77,14 +77,34 @@ class ModelRunner:
 
     def exit(self):
         if self.world_size > 1:
-            self.shm.close()
-            dist.barrier()
+            try:
+                self.shm.close()
+            except Exception:
+                pass
+            try:
+                # 用有界 barrier：某个 rank 可能已崩溃/失联，普通 barrier 会永久挂起，
+                # 导致 rank0 永远到不了 shm.unlink()（shared_memory 泄漏）。
+                dist.monitored_barrier(timeout=10, wait_all_ranks=True)
+            except Exception:
+                pass
             if self.rank == 0:
-                self.shm.unlink()
+                try:
+                    self.shm.unlink()
+                except Exception:
+                    pass
         if not self.enforce_eager and is_graph_available(self.device_type):
-            del self.graphs, self.graph_pool
-        synchronize(self.device_type)
-        dist.destroy_process_group()
+            try:
+                del self.graphs, self.graph_pool
+            except Exception:
+                pass
+        try:
+            synchronize(self.device_type)
+        except Exception:
+            pass
+        try:
+            dist.destroy_process_group()
+        except Exception:
+            pass
 
     def loop(self):
         while True:
