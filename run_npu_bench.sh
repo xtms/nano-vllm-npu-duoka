@@ -17,7 +17,7 @@ export ASCEND_GLOBAL_LOG_LEVEL=1
 # ---------- 配置 ----------
 MODEL_PATH=${MODEL_PATH:-"/data2/models/Qwen3-0.6B"}
 DEVICE_TYPE=${DEVICE_TYPE:-"npu"}
-MEMORY_UTIL=${MEMORY_UTIL:-"0.9"}
+MEMORY_UTIL=${MEMORY_UTIL:-"0.92"}
 TP_SIZE=${TP_SIZE:-"2"}
 # 必须 export：内嵌 python 用 os.environ.get('DEVICE_IDS') 读取，
 # 不 export 则子进程读不到，回退成默认 [0..tp-1]。
